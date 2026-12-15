@@ -20,7 +20,7 @@ const menuItems = [
   { title: "Saturday Orders", url: "/saturday", icon: CalendarDays },
   { title: "Shop Sales & Returns", url: "/shop-returns", icon: Store },
   { title: "🎄 Xmas Orders", url: "/christmas/orders", icon: Gift },
-  { title: "🎄 Xmas Delivery", url: "/christmas/delivery", icon: Gift },
+  { title: "🎄 Xmas Delivery & Route", url: "/christmas/delivery", icon: Gift },
   { title: "🎄 Xmas Weekly", url: "/christmas/weekly", icon: Gift },
   { title: "🎄 Xmas Monthly", url: "/christmas/monthly", icon: Gift },
   { title: "Product Totals", url: "/product-totals", icon: BarChart3 },

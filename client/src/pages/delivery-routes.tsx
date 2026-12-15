@@ -5,7 +5,8 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
-import { MapPin, Route, Truck, Store, Loader2 } from "lucide-react";
+import { MapPin, Route, Truck, Store, Loader2, Tag, Printer, StickyNote } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { DateFilter, DateRangeLabel, useDateFilter } from "@/components/date-filter";
 
 const DEPOT = {
@@ -17,7 +18,9 @@ const DEPOT = {
 
 type DeliveryAddress = {
   id: number;
+  wooId?: number | null;
   customerName: string;
+  notes?: string | null;
   address: string;
   lat: number | null;
   lng: number | null;
@@ -36,7 +39,13 @@ type RoutePlan = {
   legs: Array<{ distanceMeters: number; durationSeconds: number }>;
 };
 
-export function DeliveryRoutesContent({ tuesday }: { tuesday: boolean }) {
+const esc = (v: unknown) => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+
+/**
+ * Saturday/Tuesday routes use the week picker. Christmas passes its own date
+ * range (`xmas`) and gets Christmas-only stops, notes, labels and a route sheet.
+ */
+export function DeliveryRoutesContent({ tuesday, xmas }: { tuesday: boolean; xmas?: { from: Date; to: Date } }) {
   const dateFilter = useDateFilter();
   const mapRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<any>(null);
@@ -49,10 +58,12 @@ export function DeliveryRoutesContent({ tuesday }: { tuesday: boolean }) {
   const [routePlan, setRoutePlan] = useState<RoutePlan | null>(null);
   const [routeLoading, setRouteLoading] = useState(false);
 
-  const { from, to } = dateFilter;
+  const { from, to } = xmas ?? dateFilter;
 
   const { data: addresses, isLoading } = useQuery<DeliveryAddress[]>({
-    queryKey: ["/api/delivery-addresses", `?from=${from.toISOString()}&to=${to.toISOString()}&tuesday=${tuesday ? "true" : "false"}`],
+    queryKey: ["/api/delivery-addresses", xmas
+      ? `?from=${from.toISOString()}&to=${to.toISOString()}&mode=xmas`
+      : `?from=${from.toISOString()}&to=${to.toISOString()}&tuesday=${tuesday ? "true" : "false"}`],
   });
 
   // When the API data arrives, show it immediately then geocode missing coords incrementally
@@ -263,8 +274,39 @@ export function DeliveryRoutesContent({ tuesday }: { tuesday: boolean }) {
     };
   }, [routeStops.map(s => s.id).join(","), routePlan?.geometry?.length ?? 0]);
 
-  const title = tuesday ? "Tuesday Delivery Route" : "Saturday Delivery Route";
-  const testPrefix = tuesday ? "tuesday" : "saturday";
+  const title = xmas ? "🎄 Christmas Delivery Route" : tuesday ? "Tuesday Delivery Route" : "Saturday Delivery Route";
+  const testPrefix = xmas ? "xmas" : tuesday ? "tuesday" : "saturday";
+
+  const openLabels = (fulfilment?: "delivery" | "collection") => {
+    const params = new URLSearchParams({ from: from.toISOString(), to: to.toISOString(), mode: "xmas" });
+    if (fulfilment) params.set("fulfilment", fulfilment);
+    if (fulfilment !== "collection" && routeStops.length) params.set("sequence", routeStops.map(s => s.id).join(","));
+    window.open(`/api/orders/labels?${params}`, "_blank");
+  };
+
+  // A printable sheet for the driver: stops in order, then collections to tick off.
+  const printRouteSheet = () => {
+    const unrouted = deliveryCustomers.filter(c => !routeStops.some(s => s.id === c.id));
+    const items = (c: DeliveryAddress) => (c.itemSummary || []).map(i => `${i.quantity}× ${esc(i.name)}`).join("<br>");
+    const row = (c: DeliveryAddress, n: string) => `<tr><td class="n">${n}</td><td><b>${esc(c.customerName)}</b><div class="m">#${esc(c.wooId || c.id)}</div></td>
+      <td>${esc(c.address || "")}</td><td>${items(c)}</td><td class="note">${esc(c.notes || "")}</td><td class="tick"></td></tr>`;
+    const head = `<tr><th>#</th><th>Customer</th><th>Address</th><th>Items</th><th>Notes</th><th>✓</th></tr>`;
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Christmas route sheet</title><style>
+      body{font:12px Arial,sans-serif;margin:16px;color:#111}h1{font-size:18px;margin:0 0 2px}h2{font-size:14px;margin:18px 0 6px}
+      .sub{color:#555;margin-bottom:8px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #bbb;padding:5px;vertical-align:top;text-align:left}
+      th{background:#eee}.n{width:28px;text-align:center;font-weight:bold}.m{color:#666;font-size:10px}.note{color:#a11;font-style:italic}.tick{width:28px}
+      tr{page-break-inside:avoid}@media print{button{display:none}}</style></head><body>
+      <button onclick="print()">Print</button>
+      <h1>🎄 Christmas route sheet</h1>
+      <div class="sub">Start: ${esc(DEPOT.address)}${routeMiles !== null ? ` · ${routeMiles.toFixed(1)} miles` : ""}${routePlan?.durationSeconds ? ` · ${formatLegTime(routePlan.durationSeconds)} driving` : ""}</div>
+      <h2>Deliveries (${deliveryCustomers.length})</h2><table>${head}${routeStops.map((c, i) => row(c, String(i + 1))).join("")}${unrouted.map(c => row(c, "?")).join("")}</table>
+      ${collectionCustomers.length ? `<h2>Collections (${collectionCustomers.length})</h2><table>${head}${[...collectionCustomers].sort((a, b) => a.customerName.localeCompare(b.customerName)).map(c => row(c, "C")).join("")}</table>` : ""}
+      </body></html>`;
+    const w = window.open("", "_blank");
+    if (!w) return;
+    w.document.write(html);
+    w.document.close();
+  };
 
   const routeMiles = routePlan?.distanceMeters
     ? routePlan.distanceMeters / 1609.344
@@ -295,10 +337,30 @@ export function DeliveryRoutesContent({ tuesday }: { tuesday: boolean }) {
           <h1 className="text-2xl font-semibold tracking-tight" data-testid={`text-${testPrefix}-routes-title`}>
             {title}
           </h1>
-          <DateRangeLabel from={from} to={to} />
+          {!xmas && <DateRangeLabel from={from} to={to} />}
         </div>
-        <DateFilter {...dateFilter} testIdPrefix={`${testPrefix}-route`} />
+        {xmas ? (
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" onClick={() => openLabels()} disabled={!geocodedAddresses.length} data-testid="button-xmas-labels-all">
+              <Tag className="mr-1.5 h-4 w-4" />All labels (route order)
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => openLabels("delivery")} disabled={!deliveryCustomers.length} data-testid="button-xmas-labels-delivery">
+              <Truck className="mr-1.5 h-4 w-4" />Delivery labels
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => openLabels("collection")} disabled={!collectionCustomers.length} data-testid="button-xmas-labels-collection">
+              <Store className="mr-1.5 h-4 w-4" />Collection labels
+            </Button>
+            <Button size="sm" variant="outline" onClick={printRouteSheet} disabled={!geocodedAddresses.length} data-testid="button-xmas-route-sheet">
+              <Printer className="mr-1.5 h-4 w-4" />Route sheet
+            </Button>
+          </div>
+        ) : (
+          <DateFilter {...dateFilter} testIdPrefix={`${testPrefix}-route`} />
+        )}
       </div>
+      {xmas && geocodeProgress && (
+        <p className="text-xs text-muted-foreground -mt-4">Labels and the route sheet follow the planned stop order — wait for addresses to finish resolving before printing.</p>
+      )}
 
       {/* Geocoding progress banner — visible only while resolving addresses */}
       {geocodeProgress && (
@@ -376,7 +438,7 @@ export function DeliveryRoutesContent({ tuesday }: { tuesday: boolean }) {
                     {deliveryCustomers.map(c => (
                       <div key={c.id} className="flex items-center gap-2 text-sm py-1" data-testid={`text-delivery-customer-${c.id}`}>
                         <Badge variant="default" className="text-[10px] px-1.5 py-0 bg-blue-600 shrink-0">Delivery</Badge>
-                        <div className="min-w-0 flex-1"><div className="truncate">{c.customerName}</div><div className="text-[11px] text-muted-foreground line-clamp-2" title={(c.itemSummary||[]).map(i=>`${i.quantity}× ${i.name}`).join(" · ")}>{(c.itemSummary||[]).map(i=>`${i.quantity}× ${i.name}`).join(" · ")}</div></div>
+                        <div className="min-w-0 flex-1"><div className="truncate">{c.customerName}</div><div className="text-[11px] text-muted-foreground line-clamp-2" title={(c.itemSummary||[]).map(i=>`${i.quantity}× ${i.name}`).join(" · ")}>{(c.itemSummary||[]).map(i=>`${i.quantity}× ${i.name}`).join(" · ")}</div>{xmas && c.notes && <div className="text-[11px] text-red-700 dark:text-red-400 italic line-clamp-2" data-testid={`text-delivery-note-${c.id}`}><StickyNote className="inline w-3 h-3 mr-0.5" />{c.notes}</div>}</div>
                         {(!c.lat || !c.lng) && geocodeProgress && (
                           <Loader2 className="w-3 h-3 animate-spin text-muted-foreground/50 shrink-0 ml-auto" />
                         )}
@@ -394,7 +456,7 @@ export function DeliveryRoutesContent({ tuesday }: { tuesday: boolean }) {
                     {collectionCustomers.map(c => (
                       <div key={c.id} className="flex items-center gap-2 text-sm py-1" data-testid={`text-collection-customer-${c.id}`}>
                         <Badge variant="outline" className="text-[10px] px-1.5 py-0 shrink-0">Collection</Badge>
-                        <div className="min-w-0 flex-1"><div className="truncate">{c.customerName}</div><div className="text-[11px] text-muted-foreground line-clamp-2" title={(c.itemSummary||[]).map(i=>`${i.quantity}× ${i.name}`).join(" · ")}>{(c.itemSummary||[]).map(i=>`${i.quantity}× ${i.name}`).join(" · ")}</div></div>
+                        <div className="min-w-0 flex-1"><div className="truncate">{c.customerName}</div><div className="text-[11px] text-muted-foreground line-clamp-2" title={(c.itemSummary||[]).map(i=>`${i.quantity}× ${i.name}`).join(" · ")}>{(c.itemSummary||[]).map(i=>`${i.quantity}× ${i.name}`).join(" · ")}</div>{xmas && c.notes && <div className="text-[11px] text-red-700 dark:text-red-400 italic line-clamp-2" data-testid={`text-collection-note-${c.id}`}><StickyNote className="inline w-3 h-3 mr-0.5" />{c.notes}</div>}</div>
                       </div>
                     ))}
                   </div>
@@ -495,7 +557,7 @@ export function DeliveryRoutesContent({ tuesday }: { tuesday: boolean }) {
                     <p className="text-sm text-muted-foreground py-2">
                       {geocodeProgress
                         ? `Resolving addresses… (${geocodeProgress.done}/${geocodeProgress.total})`
-                        : "No delivery stops for this period"}
+                        : xmas ? "No Christmas deliveries in these dates" : "No delivery stops for this period"}
                     </p>
                   ) : (
                     routeStops.map((addr, idx) => (
@@ -510,6 +572,10 @@ export function DeliveryRoutesContent({ tuesday }: { tuesday: boolean }) {
                         <div className="min-w-0 flex-1">
                           <p className="text-sm font-medium truncate" data-testid={`text-stop-name-${addr.id}`}>{addr.customerName}</p>
                           <p className="text-xs text-muted-foreground truncate" data-testid={`text-stop-address-${addr.id}`}>{addr.address}</p>
+                          {xmas && (addr.itemSummary || []).length > 0 && (
+                            <p className="text-[11px] text-muted-foreground line-clamp-2">{addr.itemSummary.map(i => `${i.quantity}× ${i.name}`).join(" · ")}</p>
+                          )}
+                          {xmas && addr.notes && <p className="text-[11px] text-red-700 dark:text-red-400 italic line-clamp-2">{addr.notes}</p>}
                           {routePlan?.legs?.[idx] && (
                             <p className="text-[10px] text-muted-foreground/80 mt-0.5">
                               from previous: {formatLegDistance(routePlan.legs[idx].distanceMeters)} · {formatLegTime(routePlan.legs[idx].durationSeconds)}

@@ -6,6 +6,7 @@ import { sendTrackedSubscriptionInvite, type SubscriptionMailContext } from "./s
 import { registerDispatch, setupDispatchTables } from "./dispatch";
 import { registerShopReturns, setupShopReturnTables } from "./shop-returns";
 import { operationalWeek, operationalWeekByKey, staffOrderDate, type OperationalWeek } from "@shared/week";
+import { christmasMatcher, christmasOnly } from "./christmas";
 import express from "express";
 import type { Express } from "express";
 import { createServer, type Server } from "http";
@@ -2001,9 +2002,10 @@ export async function registerRoutes(
       };
       const category = req.query.category === "xmas" ? "xmas" : "regular";
       // Split line items rather than entire orders, preserving mixed purchases.
-      const visibleOrders = annotated.map(o => ({
-        ...o, items: o.items.filter(i => category === "xmas" ? isXmas(i) : !isXmas(i))
-      })).filter(o => o.items.length > 0);
+      // Christmas uses the shared rule (category, name or festive bundle).
+      const visibleOrders = category === "xmas"
+        ? christmasOnly(annotated, productsForCategories)
+        : annotated.map(o => ({ ...o, items: o.items.filter(i => !isXmas(i)) })).filter(o => o.items.length > 0);
       res.json(visibleOrders);
     } catch (error: any) {
       res.status(500).json({ message: error.message });
@@ -2835,9 +2837,12 @@ export async function registerRoutes(
       const from = req.query.from ? new Date(req.query.from as string) : undefined;
       const to = req.query.to ? new Date(req.query.to as string) : undefined;
       const tuesdayFilter = req.query.tuesday as string | undefined;
+      const xmasMode = req.query.mode === "xmas";
       const ordersList = await storage.getOrders(from, to);
       let filtered = ordersList;
-      if (tuesdayFilter === "true") {
+      if (xmasMode) {
+        // Christmas runs once for the season: no Saturday/Tuesday split.
+      } else if (tuesdayFilter === "true") {
         filtered = ordersList.filter(o => o.isTuesday);
       } else if (tuesdayFilter === "false") {
         filtered = ordersList.filter(o => !o.isTuesday);
@@ -2865,13 +2870,19 @@ export async function registerRoutes(
         Boolean((i.productId && christmasIds.has(i.productId)) ||
           christmasNames.has(i.productName.trim().toLowerCase()) ||
           /\b(christmas|xmas|festive bundle)\b/i.test(i.productName));
-      for (const o of ordersWithItems) {
-        const matchedSides=o.items.filter(i=>festiveSideSet.has(normaliseFestive(i.productName)));
-        const isHolidayBundle=matchedSides.length>=2;
-        o.items=o.items.filter(i=>!explicitChristmas(i) &&
-          !(isHolidayBundle && festiveSideSet.has(normaliseFestive(i.productName))));
+      if (xmasMode) {
+        // Keep only the Christmas lines; ordinary meals stay on the Sat/Tue runs.
+        const isXmasFor = christmasMatcher(await storage.getProducts());
+        for (const o of ordersWithItems) o.items = o.items.filter(isXmasFor(o.items));
+      } else {
+        for (const o of ordersWithItems) {
+          const matchedSides=o.items.filter(i=>festiveSideSet.has(normaliseFestive(i.productName)));
+          const isHolidayBundle=matchedSides.length>=2;
+          o.items=o.items.filter(i=>!explicitChristmas(i) &&
+            !(isHolidayBundle && festiveSideSet.has(normaliseFestive(i.productName))));
+        }
+        applyAddDeliveryUpgrades(ordersWithItems);
       }
-      applyAddDeliveryUpgrades(ordersWithItems);
       // Exclude any order whose items are subscription products (they show via stamped manual orders instead)
       const isSubscriptionItem = (name: string) => isSubscriptionProductName(name);
       const isAddDeliveryOnly = (items: { productName: string }[]) =>
@@ -2896,8 +2907,10 @@ export async function registerRoutes(
 
           return {
             id: o.id,
+            wooId: o.wooId,
             customerName: o.customerName,
             address: o.deliveryAddress,
+            notes: (o.customerDeliveryInstructions || o.notes || "").trim() || null,
             lat: coordsValid ? storedLat : null,
             lng: coordsValid ? storedLng : null,
             fulfillment: fulfillment as "delivery" | "collection",
@@ -3251,13 +3264,23 @@ export async function registerRoutes(
       } else if (tuesdayParam === "false") {
         filteredOrders = ordersList.filter(o => !o.isTuesday);
       }
+      const isXmasFor = christmasMatcher(allProductsForLabels);
       const ordersWithItems = await Promise.all(
         filteredOrders.map(async (order) => {
           const items = await storage.getOrderItems(order.id);
-          return { ...order, items: items.filter(i => xmasMode ? christmasItem(i) : !christmasItem(i)) };
+          return { ...order, items: xmasMode ? items.filter(isXmasFor(items)) : items.filter(i => !christmasItem(i)) };
         })
       );
       if (!xmasMode) applyAddDeliveryUpgrades(ordersWithItems);
+
+      // Optional: only deliveries or only collections, and a route order
+      // (comma-separated order ids) so delivery labels come out stop by stop.
+      const fulfilmentParam = req.query.fulfilment === "delivery" || req.query.fulfilment === "collection" ? req.query.fulfilment : null;
+      const stopNumber = new Map<number, number>();
+      String(req.query.sequence || "").split(",").slice(0, 1000).forEach((v, i) => {
+        const id = Number.parseInt(v, 10);
+        if (Number.isInteger(id) && id > 0 && !stopNumber.has(id)) stopNumber.set(id, i + 1);
+      });
 
       const subscriptionItemRe = /\bmeal\s+subscription\b/i;
       const isAddDeliveryOnlyLabel = (items: { productName: string }[]) =>
@@ -3267,8 +3290,14 @@ export async function registerRoutes(
       const labelOrders = ordersWithItems.filter(o =>
         o.items.length > 0 && !["cancelled","refunded","failed","trash"].includes((o.status||"").toLowerCase()) &&
         !o.items.some(i => subscriptionItemRe.test(i.productName)) &&
-        !isAddDeliveryOnlyLabel(o.items)
+        !isAddDeliveryOnlyLabel(o.items) &&
+        (!fulfilmentParam || (fulfilmentParam === "delivery") === (o.fulfillmentType === "delivery"))
       );
+      if (stopNumber.size > 0 || xmasMode) {
+        // Deliveries in stop order (unrouted ones after), then collections A–Z.
+        const rank = (o: typeof labelOrders[number]) => o.fulfillmentType === "delivery" ? (stopNumber.get(o.id) ?? 100000) : 200000;
+        labelOrders.sort((a, b) => rank(a) - rank(b) || a.customerName.localeCompare(b.customerName));
+      }
 
       // Exact Avery L7163 measurements
       const MM = 2.83465; // 1 mm in PDF points
@@ -3325,7 +3354,8 @@ export async function registerRoutes(
         doc.restore();
 
         const isDelivery = order.fulfillmentType === "delivery";
-        const tag = `[ ${isDelivery ? "DELIVERY" : "COLLECTION"} ]`;
+        const stop = isDelivery ? stopNumber.get(order.id) : undefined;
+        const tag = `[ ${xmasMode ? "XMAS " : ""}${isDelivery ? "DELIVERY" : "COLLECTION"}${stop ? ` · STOP ${stop}` : ""} ]`;
 
         // Build item summary text
         const itemSummary: Record<string, number> = {};
@@ -3347,7 +3377,11 @@ export async function registerRoutes(
           else typeCounts.Meals += item.quantity;
         }
         const activeTypes = Object.entries(typeCounts).filter(([,count]) => count > 0);
-        const categorySummary = activeTypes.map(([name,count]) => `${count} ${name.toLowerCase()}`).join(" | ");
+        // Christmas lines are sides and bundles, not meals: count them as items.
+        const xmasCount = order.items.reduce((n, i) => /add\s+delivery/i.test(i.productName) ? n : n + i.quantity, 0);
+        const categorySummary = xmasMode
+          ? `${xmasCount} Christmas item${xmasCount === 1 ? "" : "s"}`
+          : activeTypes.map(([name,count]) => `${count} ${name.toLowerCase()}`).join(" | ");
         const totalsText = categorySummary;
         const noteText = (order.customerDeliveryInstructions || order.notes || "").trim();
 
