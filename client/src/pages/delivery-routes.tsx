@@ -142,7 +142,8 @@ export function DeliveryRoutesContent({ tuesday, xmas }: { tuesday: boolean; xma
   }
 
   // Ask the backend for a road-network route once geocoding settles. The backend
-  // uses OSRM/OpenStreetMap and keeps the depot fixed as the starting point.
+  // gets real road driving times (OSRM/OpenStreetMap), starts at the depot and
+  // picks the order and finishing stop with the least total driving.
   useEffect(() => {
     if (deliveryStops.length === 0) {
       setRoutePlan(null);
@@ -525,7 +526,7 @@ export function DeliveryRoutesContent({ tuesday, xmas }: { tuesday: boolean; xma
                     <Badge variant="outline">{formatLegTime(routePlan!.durationSeconds)}</Badge>
                   )}
                   <Badge variant="outline">
-                    {routePlan?.source === "osrm" ? "Road-network route" : "Local fallback route"}
+                    {routePlan?.source === "osrm" ? "Optimised on road driving times" : "Rough route (road router unavailable)"}
                   </Badge>
                   {unresolvedCount > 0 && (
                     <Badge variant="outline" className="border-amber-300 text-amber-700">

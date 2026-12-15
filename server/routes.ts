@@ -7,6 +7,7 @@ import { registerDispatch, setupDispatchTables } from "./dispatch";
 import { registerShopReturns, setupShopReturnTables } from "./shop-returns";
 import { operationalWeek, operationalWeekByKey, staffOrderDate, type OperationalWeek } from "@shared/week";
 import { christmasMatcher, christmasOnly } from "./christmas";
+import { planRoute } from "./route-planner";
 import express from "express";
 import type { Express } from "express";
 import { createServer, type Server } from "http";
@@ -2977,74 +2978,9 @@ export async function registerRoutes(
         });
       }
 
-      // OSRM's public demo router uses OpenStreetMap's road graph, so the route
-      // follows actual drivable roads instead of straight-line point hopping.
-      // For a non-round-trip OSRM requires a fixed destination. Use the stop
-      // furthest from the depot as the end point, which is a good delivery-route
-      // heuristic and avoids finishing by doubling back across the service area.
-      const furthestStop = [...stops].sort((a: any, b: any) =>
-        haversineKm(DELIVERY_DEPOT.lat, DELIVERY_DEPOT.lng, b.lat, b.lng) -
-        haversineKm(DELIVERY_DEPOT.lat, DELIVERY_DEPOT.lng, a.lat, a.lng)
-      )[0];
-
-      const orderedInputStops = [
-        ...stops.filter((stop: any) => stop.id !== furthestStop.id),
-        furthestStop,
-      ];
-
-      const coordinates = [
-        `${DELIVERY_DEPOT.lng},${DELIVERY_DEPOT.lat}`,
-        ...orderedInputStops.map((stop: any) => `${stop.lng},${stop.lat}`),
-      ].join(";");
-
-      const url =
-        `https://router.project-osrm.org/trip/v1/driving/${coordinates}` +
-        "?source=first&destination=last&roundtrip=false&overview=full&geometries=geojson&steps=false";
-
-      const response = await fetch(url, {
-        headers: { "User-Agent": "SimpleKitchenPrepDeliveryRoutes/1.0" },
-      });
-
-      if (!response.ok) {
-        throw new Error(`OSRM routing error (${response.status})`);
-      }
-
-      const payload = await response.json() as any;
-      const trip = payload?.trips?.[0];
-      const waypoints = Array.isArray(payload?.waypoints) ? payload.waypoints : [];
-
-      if (!trip || !Array.isArray(trip.geometry?.coordinates)) {
-        throw new Error("Road router returned no usable trip");
-      }
-
-      const orderedStops = orderedInputStops
-        .map((stop: any, inputIndex: number) => {
-          const waypoint = waypoints[inputIndex + 1];
-          return {
-            stop,
-            waypointIndex: Number.isInteger(waypoint?.waypoint_index)
-              ? waypoint.waypoint_index
-              : inputIndex + 1,
-          };
-        })
-        .sort((a: any, b: any) => a.waypointIndex - b.waypointIndex)
-        .map((entry: any) => entry.stop.id);
-
-      const geometry = trip.geometry.coordinates.map((pair: number[]) => [pair[1], pair[0]]);
-
-      res.json({
-        source: "osrm",
-        orderedStopIds: orderedStops,
-        geometry,
-        distanceMeters: Number(trip.distance || 0),
-        durationSeconds: Number(trip.duration || 0),
-        legs: Array.isArray(trip.legs)
-          ? trip.legs.map((leg: any) => ({
-              distanceMeters: Number(leg.distance || 0),
-              durationSeconds: Number(leg.duration || 0),
-            }))
-          : [],
-      });
+      // Real road driving times between every pair of stops, then the best
+      // order worked out locally (finishing wherever is quickest).
+      res.json(await planRoute(DELIVERY_DEPOT, stops));
     } catch (error: any) {
       // The client has a local fallback optimiser, so a public OSRM outage should
       // degrade gracefully rather than breaking the route page.
@@ -3274,7 +3210,8 @@ export async function registerRoutes(
       if (!xmasMode) applyAddDeliveryUpgrades(ordersWithItems);
 
       // Optional: only deliveries or only collections, and a route order
-      // (comma-separated order ids) so delivery labels come out stop by stop.
+      // (comma-separated order ids) so delivery labels print in van-loading
+      // order. The stop number itself is not printed.
       const fulfilmentParam = req.query.fulfilment === "delivery" || req.query.fulfilment === "collection" ? req.query.fulfilment : null;
       const stopNumber = new Map<number, number>();
       String(req.query.sequence || "").split(",").slice(0, 1000).forEach((v, i) => {
@@ -3354,8 +3291,7 @@ export async function registerRoutes(
         doc.restore();
 
         const isDelivery = order.fulfillmentType === "delivery";
-        const stop = isDelivery ? stopNumber.get(order.id) : undefined;
-        const tag = `[ ${xmasMode ? "XMAS " : ""}${isDelivery ? "DELIVERY" : "COLLECTION"}${stop ? ` · STOP ${stop}` : ""} ]`;
+        const tag = `[ ${xmasMode ? "XMAS " : ""}${isDelivery ? "DELIVERY" : "COLLECTION"} ]`;
 
         // Build item summary text
         const itemSummary: Record<string, number> = {};
