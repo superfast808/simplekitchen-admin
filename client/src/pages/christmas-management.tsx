@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { DeliveryRoutesContent } from "@/pages/delivery-routes";
+import { XmasDishBreakdown } from "@/components/xmas-dish-breakdown";
 type Item={productName:string;quantity:number;price:string};
 type Order={id:number;wooId:number|null;customerName:string;orderDate:string;fulfillmentType:string;deliveryAddress:string|null;customerDeliveryInstructions?:string|null;status:string;items:Item[];shippingTotal:string|null};
 type Mode="orders"|"delivery"|"weekly"|"monthly";
@@ -38,6 +39,7 @@ export default function ChristmasManagement({mode}:{mode:Mode}){
    <div><p className="text-sm text-muted-foreground">Christmas items only · regular meals in the same order stay on their Saturday/Tuesday run</p></div>
    <div className="flex flex-wrap items-center gap-2"><span className="text-sm text-muted-foreground">Orders placed</span><Input aria-label="Start date" type="date" value={from} onChange={e=>setFrom(e.target.value)} className="w-40" data-testid="input-xmas-from"/><span className="text-sm text-muted-foreground">to</span><Input aria-label="End date" type="date" value={to} onChange={e=>setTo(e.target.value)} className="w-40" data-testid="input-xmas-to"/><DebugExportButton page="christmas-delivery" from={range.from} to={range.to} day="xmas"/></div>
   </div>
+  <div className="px-6 pt-4">{isError?<p className="text-sm text-destructive">Couldn't load Christmas orders.</p>:<XmasDishBreakdown orders={orders} loading={isLoading} rangeLabel={`Orders placed ${from} to ${to}`}/>}</div>
   <DeliveryRoutesContent tuesday={false} xmas={range}/>
  </div>;
  const printLabels=()=>window.open(`/api/orders/labels?from=${encodeURIComponent(from+"T00:00:00Z")}&to=${encodeURIComponent(to+"T23:59:59Z")}&mode=xmas`,"_blank");
